@@ -46,6 +46,8 @@ product questions using backend LLM services, agents, and RAG databases.
 
 [Splunk integration](https://lightspeed-core.github.io/lightspeed-stack/user_doc/splunk.html)
 
+[Request telemetry records](https://lightspeed-core.github.io/lightspeed-stack/user_doc/request_telemetry.html)
+
 [OpenTelemetry tracing](https://lightspeed-core.github.io/lightspeed-stack/user_doc/opentelemetry.html)
 
 ## Developer doc

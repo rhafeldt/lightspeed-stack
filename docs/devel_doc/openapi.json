@@ -12268,6 +12268,11 @@
                         "title": "Splunk configuration",
                         "description": "Splunk HEC configuration for sending telemetry events."
                     },
+                    "request_telemetry": {
+                        "$ref": "#/components/schemas/RequestTelemetryConfiguration",
+                        "title": "Request telemetry configuration",
+                        "description": "Storage of one telemetry record per completed request in the service database."
+                    },
                     "observability": {
                         "$ref": "#/components/schemas/ObservabilityConfiguration",
                         "title": "Observability configuration",
@@ -19074,6 +19079,20 @@
                 "type": "object",
                 "title": "ReferencedDocument",
                 "description": "Model representing a document referenced in generating a response.\n\nAttributes:\n    doc_url: Url to the referenced doc.\n    doc_title: Title of the referenced doc.\n    document_id: Document ID for preserving identity during deduplication."
+            },
+            "RequestTelemetryConfiguration": {
+                "properties": {
+                    "enabled": {
+                        "type": "boolean",
+                        "title": "Enabled",
+                        "description": "Store one telemetry record per completed request in the service database.",
+                        "default": false
+                    }
+                },
+                "additionalProperties": false,
+                "type": "object",
+                "title": "RequestTelemetryConfiguration",
+                "description": "Per-request telemetry record storage configuration.\n\nWhen enabled, one row per completed request on the rlsapi v1 ``/infer``\nand ``/responses`` endpoints is written to the ``request_telemetry``\ntable in the service database (see the ``database`` section). Each row\nholds the question, full model input, response, tool calls and results,\nRed Hat identity (org and system IDs), token counts, and timing.\n\nThe stored rows contain end-user content. Enable this only where storing\nthat content is approved, and configure the database retention\naccordingly."
             },
             "RerankerConfiguration": {
                 "properties": {

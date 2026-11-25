@@ -16,6 +16,10 @@ User conversation models.
 
 Persistence models for the versioned prompt catalog.
 
+## [request_telemetry.py](request_telemetry.py)
+
+Per-request telemetry record model.
+
 ## [saved_prompts.py](saved_prompts.py)
 
 User saved prompt models.

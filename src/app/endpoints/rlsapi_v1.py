@@ -46,6 +46,12 @@ from models.api.responses.successful.rlsapi import (
 from models.common import TurnSummary
 from models.config import Action, RedactionConfig
 from observability import InferenceEventData, build_inference_event, send_splunk_event
+from observability.request_telemetry import (
+    RequestTelemetryData,
+    extract_tool_summaries,
+    is_request_telemetry_enabled,
+    queue_request_telemetry,
+)
 from pydantic_ai_lightspeed.capabilities.redaction.core import redact_text
 from utils.endpoints import check_configuration_loaded
 from utils.model_list import parse_model_list_response
@@ -75,6 +81,7 @@ from utils.responses import (
 from utils.rh_identity import AUTH_DISABLED, get_rh_identity_context
 from utils.shields import run_shield_moderation_v2
 from utils.suid import get_suid
+from utils.token_counter import TokenCounter
 from utils.types import Responses
 
 logger = get_logger(__name__)
@@ -444,6 +451,67 @@ async def _check_shield_moderation(  # pylint: disable=too-many-arguments,too-ma
         ),
         moderated_input,
     )
+
+
+def _queue_request_telemetry(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+    background_tasks: BackgroundTasks,
+    infer_request: RlsapiV1InferRequest,
+    request: Request,
+    request_id: str,
+    response: OpenAIResponseObject,
+    model_input: str,
+    instructions: str,
+    response_text: str,
+    model_id: str,
+    inference_time: float,
+    token_usage: TokenCounter,
+) -> None:
+    """Queue a request telemetry record for a completed /infer request.
+
+    No-op unless ``request_telemetry.enabled`` is set in the configuration.
+
+    Args:
+        background_tasks: FastAPI background task manager.
+        infer_request: Original rlsapi v1 inference request.
+        request: FastAPI request object used to resolve identity context.
+        request_id: Unique identifier for the request.
+        response: Full response object returned by the LLM call.
+        model_input: Exact input sent to the model (after redaction).
+        instructions: System instructions sent to the model.
+        response_text: Response text sent to the client.
+        model_id: Model identifier in provider/model format.
+        inference_time: Request processing duration in seconds.
+        token_usage: Token usage for the LLM call.
+
+    """
+    if not is_request_telemetry_enabled():
+        return
+    org_id, system_id = get_rh_identity_context(request)
+    systeminfo = infer_request.context.systeminfo
+    tool_calls, tool_results = extract_tool_summaries(response.output)
+    data = RequestTelemetryData(
+        id=request_id,
+        endpoint=ENDPOINT_PATH_INFER,
+        org_id=org_id,
+        system_id=system_id,
+        model=model_id,
+        question=infer_request.question,
+        model_input=model_input,
+        response=response_text,
+        instructions=instructions,
+        response_id=response.id,
+        user_agent=request.headers.get("User-Agent"),
+        client_version=infer_request.context.cla.version or None,
+        system_os=systeminfo.os or None,
+        system_version=systeminfo.version or None,
+        system_arch=systeminfo.arch or None,
+        tool_calls=tool_calls,
+        tool_results=tool_results,
+        input_tokens=token_usage.input_tokens,
+        output_tokens=token_usage.output_tokens,
+        inference_time=inference_time,
+    )
+    queue_request_telemetry(data, background_tasks)
 
 
 def _record_inference_failure(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -881,6 +949,19 @@ async def infer_endpoint(  # pylint: disable=R0914,R0915
             "infer_with_llm",
             input_tokens=token_usage.input_tokens,
             output_tokens=token_usage.output_tokens,
+        )
+        _queue_request_telemetry(
+            background_tasks,
+            infer_request,
+            request,
+            request_id,
+            response,
+            moderated_input,
+            instructions,
+            response_text,
+            model_id,
+            inference_time,
+            token_usage,
         )
 
         logger.info(

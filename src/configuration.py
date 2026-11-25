@@ -31,6 +31,7 @@ from models.config import (
     OkpConfiguration,
     QuotaHandlersConfiguration,
     RagConfiguration,
+    RequestTelemetryConfiguration,
     RerankerConfiguration,
     RlsapiV1Configuration,
     ServiceConfiguration,
@@ -551,6 +552,13 @@ class AppConfig:  # pylint: disable=too-many-public-methods
         if self._configuration is None:
             raise LogicError("logic error: configuration is not loaded")
         return self._configuration.splunk
+
+    @property
+    def request_telemetry(self) -> RequestTelemetryConfiguration:
+        """Return per-request telemetry record storage configuration."""
+        if self._configuration is None:
+            raise LogicError("logic error: configuration is not loaded")
+        return self._configuration.request_telemetry
 
     @property
     def deployment_environment(self) -> str:

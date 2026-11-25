@@ -96,6 +96,10 @@ Unit tests for QuotaSchedulerConfig model.
 
 Unit tests for RAG and OKP configuration models.
 
+## [test_request_telemetry_configuration.py](test_request_telemetry_configuration.py)
+
+Unit tests for RequestTelemetryConfiguration model.
+
 ## [test_reranker_configuration.py](test_reranker_configuration.py)
 
 Unit tests for RerankerConfiguration model.

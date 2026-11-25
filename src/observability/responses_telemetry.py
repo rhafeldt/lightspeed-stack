@@ -14,6 +14,7 @@ from models.common.responses.contexts import ResponsesContext
 from models.common.responses.responses_api_params import ResponsesApiParams
 from models.common.turn_summary import TurnSummary
 from observability import ResponsesEventData, build_responses_event
+from observability.request_telemetry import queue_completed_response_telemetry
 from observability.splunk import dispatch_splunk_event
 from utils.suid import normalize_conversation_id
 
@@ -139,7 +140,10 @@ def queue_completed_response_event(
     completed_at: datetime,
     response_text: str,
 ) -> None:
-    """Queue Splunk telemetry for a completed Responses API request.
+    """Queue Splunk telemetry and the request telemetry record for a completed request.
+
+    The request telemetry record is only stored when
+    ``request_telemetry.enabled`` is set in the configuration.
 
     Args:
         api_params: Responses API parameters for the completed request.
@@ -151,6 +155,7 @@ def queue_completed_response_event(
     """
     if context.moderation_result.decision != "passed":
         return
+    inference_time = (completed_at - context.started_at).total_seconds()
     queue_responses_splunk_event(
         background_tasks=context.background_tasks,
         input_text=context.input_text,
@@ -158,9 +163,12 @@ def queue_completed_response_event(
         conversation_id=normalize_conversation_id(api_params.conversation),
         model=api_params.model,
         rh_identity_context=context.rh_identity_context,
-        inference_time=(completed_at - context.started_at).total_seconds(),
+        inference_time=inference_time,
         sourcetype="responses_completed",
         input_tokens=turn_summary.token_usage.input_tokens,
         output_tokens=turn_summary.token_usage.output_tokens,
         user_agent=context.user_agent,
+    )
+    queue_completed_response_telemetry(
+        api_params, context, turn_summary, inference_time, response_text
     )

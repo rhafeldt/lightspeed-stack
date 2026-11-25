@@ -1375,6 +1375,28 @@ class SplunkConfiguration(ConfigurationBase):
         return self
 
 
+class RequestTelemetryConfiguration(ConfigurationBase):
+    """Per-request telemetry record storage configuration.
+
+    When enabled, one row per completed request on the rlsapi v1 ``/infer``
+    and ``/responses`` endpoints is written to the ``request_telemetry``
+    table in the service database (see the ``database`` section). Each row
+    holds the question, full model input, response, tool calls and results,
+    Red Hat identity (org and system IDs), token counts, and timing.
+
+    The stored rows contain end-user content. Enable this only where storing
+    that content is approved, and configure the database retention
+    accordingly.
+    """
+
+    enabled: bool = Field(
+        default=False,
+        title="Enabled",
+        description="Store one telemetry record per completed request in the "
+        "service database.",
+    )
+
+
 class UserDataCollection(ConfigurationBase):
     """User data collection configuration."""
 
@@ -4043,6 +4065,13 @@ class Configuration(ConfigurationBase):
         default=None,
         title="Splunk configuration",
         description="Splunk HEC configuration for sending telemetry events.",
+    )
+
+    request_telemetry: RequestTelemetryConfiguration = Field(
+        default_factory=RequestTelemetryConfiguration,
+        title="Request telemetry configuration",
+        description="Storage of one telemetry record per completed request "
+        "in the service database.",
     )
 
     observability: ObservabilityConfiguration = Field(
