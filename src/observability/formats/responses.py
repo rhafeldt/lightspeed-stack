@@ -5,7 +5,7 @@ To implement a custom format, create a new module in this package with your own
 event builder function that returns a dict, then pass the result to send_splunk_event().
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from configuration import configuration
@@ -25,6 +25,8 @@ class ResponsesEventData:  # pylint: disable=too-many-instance-attributes
     input_tokens: int = 0
     output_tokens: int = 0
     user_agent: Optional[str] = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_results: list[dict[str, Any]] = field(default_factory=list)
 
 
 def build_responses_event(data: ResponsesEventData) -> dict[str, Any]:
@@ -48,4 +50,6 @@ def build_responses_event(data: ResponsesEventData) -> dict[str, Any]:
         "system_id": data.system_id,
         "total_llm_tokens": data.input_tokens + data.output_tokens,
         "user_agent": data.user_agent,
+        "tool_calls": data.tool_calls,
+        "tool_results": data.tool_results,
     }

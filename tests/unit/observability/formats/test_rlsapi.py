@@ -48,6 +48,8 @@ def test_builds_event_with_all_fields(
     assert event["deployment"] == "production"
     assert not event["refined_questions"]
     assert event["context"] == ""
+    assert event["tool_calls"] == []
+    assert event["tool_results"] == []
     assert event["total_llm_tokens"] == 0
 
 
@@ -101,3 +103,19 @@ def test_handles_auth_disabled_values(mocker: MockerFixture) -> None:
 
     assert event["org_id"] == "auth_disabled"
     assert event["system_id"] == "auth_disabled"
+
+
+def test_builds_event_with_context_and_tool_calls(
+    mocker: MockerFixture, sample_event_data: InferenceEventData
+) -> None:
+    """Test context, tool_calls, and tool_results are passed through to the event."""
+    mocker.patch("observability.formats.rlsapi.configuration")
+    sample_event_data.context = "piped stdin"
+    sample_event_data.tool_calls = [{"id": "call_1", "name": "search_portal"}]
+    sample_event_data.tool_results = [{"id": "call_1", "content": "result"}]
+
+    event = build_inference_event(sample_event_data)
+
+    assert event["context"] == "piped stdin"
+    assert event["tool_calls"] == [{"id": "call_1", "name": "search_portal"}]
+    assert event["tool_results"] == [{"id": "call_1", "content": "result"}]
