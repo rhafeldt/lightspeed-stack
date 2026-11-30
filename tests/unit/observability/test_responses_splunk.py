@@ -20,9 +20,17 @@ from app.endpoints.responses import (
 )
 from configuration import AppConfig
 from models.api.requests import ResponsesRequest
-from models.common.turn_summary import RAGContext, TurnSummary
+from models.common.turn_summary import (
+    RAGContext,
+    ToolCallSummary,
+    ToolResultSummary,
+    TurnSummary,
+)
 from observability.formats.responses import ResponsesEventData
-from observability.responses_telemetry import queue_responses_splunk_event
+from observability.responses_telemetry import (
+    queue_completed_response_event,
+    queue_responses_splunk_event,
+)
 from observability.splunk import _fire_and_forget_tasks
 from tests.unit.app.endpoints.test_responses import build_api_params_and_context
 from tests.unit.conftest import mock_async_ogx_client
@@ -165,6 +173,62 @@ class TestQueueResponsesSplunkEvent:
             background_tasks=mock_background_tasks,
             fire_and_forget=False,
         )
+
+    def test_completed_event_includes_tool_calls_and_results(
+        self,
+        mocker: MockerFixture,
+    ) -> None:
+        """Verify completed events carry the turn summary's tool calls and results."""
+        mock_queue = mocker.patch(f"{TELEMETRY_MODULE}.queue_responses_splunk_event")
+        context = mocker.Mock()
+        context.moderation_result.decision = "passed"
+        context.started_at = datetime.now(UTC)
+        turn_summary = TurnSummary(
+            tool_calls=[
+                ToolCallSummary(
+                    id="mcp_1",
+                    name="search_portal",
+                    args={"query": "ssh", "server_label": "okp"},
+                    type="mcp_call",
+                )
+            ],
+            tool_results=[
+                ToolResultSummary(
+                    id="mcp_1",
+                    status="success",
+                    content="OKP result",
+                    type="mcp_call",
+                    round=1,
+                )
+            ],
+        )
+
+        queue_completed_response_event(
+            api_params=mocker.Mock(conversation=VALID_CONV_ID),
+            context=context,
+            turn_summary=turn_summary,
+            completed_at=datetime.now(UTC),
+            response_text="answer",
+        )
+
+        call_kwargs = mock_queue.call_args[1]
+        assert call_kwargs["tool_calls"] == [
+            {
+                "id": "mcp_1",
+                "name": "search_portal",
+                "args": {"query": "ssh", "server_label": "okp"},
+                "type": "mcp_call",
+            }
+        ]
+        assert call_kwargs["tool_results"] == [
+            {
+                "id": "mcp_1",
+                "status": "success",
+                "content": "OKP result",
+                "type": "mcp_call",
+                "round": 1,
+            }
+        ]
 
     def test_fire_and_forget_dispatches_via_create_task(
         self,

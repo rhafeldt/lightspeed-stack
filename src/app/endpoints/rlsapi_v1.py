@@ -66,6 +66,7 @@ from utils.query import (
 )
 from utils.quota_utils import check_tokens_available
 from utils.responses import (
+    build_tool_call_summary,
     build_turn_summary,
     check_model_configured,
     extract_text_from_response_items,
@@ -306,7 +307,30 @@ async def _call_llm(
     return cast("OpenAIResponseObject", response)
 
 
-def _queue_splunk_event(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def _extract_tool_summaries(
+    response: OpenAIResponseObject,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract JSON-serializable tool call and result summaries for telemetry.
+
+    Args:
+        response: The full LLM response object.
+
+    Returns:
+        Tuple of (tool_calls, tool_results) as lists of dictionaries.
+
+    """
+    tool_calls: list[dict[str, Any]] = []
+    tool_results: list[dict[str, Any]] = []
+    for item in response.output:
+        tool_call, tool_result = build_tool_call_summary(item)
+        if tool_call is not None:
+            tool_calls.append(tool_call.model_dump(mode="json"))
+        if tool_result is not None:
+            tool_results.append(tool_result.model_dump(mode="json"))
+    return tool_calls, tool_results
+
+
+def _queue_splunk_event(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     background_tasks: BackgroundTasks,
     infer_request: RlsapiV1InferRequest,
     request: Request,
@@ -316,6 +340,8 @@ def _queue_splunk_event(  # pylint: disable=too-many-arguments,too-many-position
     sourcetype: str,
     input_tokens: int = 0,
     output_tokens: int = 0,
+    tool_calls: Optional[list[dict[str, Any]]] = None,
+    tool_results: Optional[list[dict[str, Any]]] = None,
 ) -> None:
     """Build and queue a Splunk telemetry event for background sending.
 
@@ -329,10 +355,18 @@ def _queue_splunk_event(  # pylint: disable=too-many-arguments,too-many-position
         sourcetype: Splunk sourcetype to use when sending the event.
         input_tokens: Number of prompt tokens consumed by the LLM call.
         output_tokens: Number of completion tokens produced by the LLM call.
+        tool_calls: JSON-serialized tool call summaries from the LLM response.
+        tool_results: JSON-serialized tool result summaries from the LLM response.
 
     """
     org_id, system_id = get_rh_identity_context(request)
-    systeminfo = infer_request.context.systeminfo
+    request_context = infer_request.context
+    systeminfo = request_context.systeminfo
+    context_parts = [
+        request_context.stdin,
+        request_context.attachments.contents,
+        request_context.terminal.output,
+    ]
 
     event_data = InferenceEventData(
         question=infer_request.question,
@@ -352,6 +386,9 @@ def _queue_splunk_event(  # pylint: disable=too-many-arguments,too-many-position
         system_arch=systeminfo.arch,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        context="\n\n".join(part for part in context_parts if part),
+        tool_calls=tool_calls or [],
+        tool_results=tool_results or [],
     )
 
     event = build_inference_event(event_data)
@@ -871,6 +908,7 @@ async def infer_endpoint(  # pylint: disable=R0914,R0915
                 request_id,
             )
 
+        tool_calls, tool_results = _extract_tool_summaries(response)
         _queue_splunk_event(
             background_tasks,
             infer_request,
@@ -881,6 +919,8 @@ async def infer_endpoint(  # pylint: disable=R0914,R0915
             "infer_with_llm",
             input_tokens=token_usage.input_tokens,
             output_tokens=token_usage.output_tokens,
+            tool_calls=tool_calls,
+            tool_results=tool_results,
         )
 
         logger.info(

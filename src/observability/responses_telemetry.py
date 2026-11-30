@@ -5,7 +5,7 @@ functions co-located with the endpoint they serve.
 """
 
 from datetime import UTC, datetime
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import BackgroundTasks
 
@@ -20,7 +20,7 @@ from utils.suid import normalize_conversation_id
 logger = get_logger(__name__)
 
 
-def queue_responses_splunk_event(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def queue_responses_splunk_event(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     background_tasks: Optional[BackgroundTasks],
     input_text: str,
     response_text: str,
@@ -33,6 +33,8 @@ def queue_responses_splunk_event(  # pylint: disable=too-many-arguments,too-many
     output_tokens: int = 0,
     fire_and_forget: bool = False,
     user_agent: Optional[str] = None,
+    tool_calls: Optional[list[dict[str, Any]]] = None,
+    tool_results: Optional[list[dict[str, Any]]] = None,
 ) -> None:
     """Build and queue a Splunk telemetry event for the responses endpoint.
 
@@ -54,6 +56,8 @@ def queue_responses_splunk_event(  # pylint: disable=too-many-arguments,too-many
             of background_tasks.  Use for error paths where an HTTPException
             follows, since FastAPI discards BackgroundTasks on non-2xx responses.
         user_agent: Sanitized User-Agent string from the request header, or None.
+        tool_calls: JSON-serialized tool call summaries, or None.
+        tool_results: JSON-serialized tool result summaries, or None.
 
     """
     if not fire_and_forget and background_tasks is None:
@@ -69,6 +73,8 @@ def queue_responses_splunk_event(  # pylint: disable=too-many-arguments,too-many
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         user_agent=user_agent,
+        tool_calls=tool_calls or [],
+        tool_results=tool_results or [],
     )
     event = build_responses_event(event_data)
     dispatch_splunk_event(
@@ -144,7 +150,7 @@ def queue_completed_response_event(
     Args:
         api_params: Responses API parameters for the completed request.
         context: Request-scoped Responses API context.
-        turn_summary: Summary containing token usage for telemetry.
+        turn_summary: Summary containing token usage and tool calls for telemetry.
         completed_at: Time when response handling completed.
         response_text: Final text sent to the client.
 
@@ -163,4 +169,6 @@ def queue_completed_response_event(
         input_tokens=turn_summary.token_usage.input_tokens,
         output_tokens=turn_summary.token_usage.output_tokens,
         user_agent=context.user_agent,
+        tool_calls=[c.model_dump(mode="json") for c in turn_summary.tool_calls],
+        tool_results=[r.model_dump(mode="json") for r in turn_summary.tool_results],
     )

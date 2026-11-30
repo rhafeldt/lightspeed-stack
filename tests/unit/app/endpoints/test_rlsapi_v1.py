@@ -1000,7 +1000,73 @@ async def test_infer_queues_splunk_event_on_success(
     mock_background_tasks.add_task.assert_called_once()
     call_args = mock_background_tasks.add_task.call_args
     assert call_args[0][1]["question"] == "How do I list files?"
+    assert call_args[0][1]["context"] == ""
+    assert call_args[0][1]["tool_calls"] == []
     assert call_args[0][2] == "infer_with_llm"
+
+
+@pytest.mark.asyncio
+async def test_infer_splunk_event_includes_context_and_tool_calls(
+    mocker: MockerFixture,
+    mock_configuration: AppConfig,
+    mock_auth_resolvers: None,
+    mock_request_factory: Callable[..., Any],
+    mock_background_tasks: Any,
+) -> None:
+    """Test the success Splunk event carries CLA context and OKP tool calls."""
+    mcp_call = mocker.Mock(
+        type="mcp_call",
+        id="mcp_1",
+        arguments='{"query": "ssh"}',
+        server_label="okp",
+        output="OKP result",
+        error=None,
+    )
+    mcp_call.name = "search_portal"
+    mock_response = mocker.Mock()
+    mock_response.output = [
+        mcp_call,
+        _create_mock_response_output(mocker, "Answer"),
+    ]
+    mock_response.usage = mocker.Mock(input_tokens=10, output_tokens=5)
+    _setup_responses_mock(mocker, mocker.AsyncMock(return_value=mock_response))
+
+    infer_request = RlsapiV1InferRequest(
+        question="Why did this fail?",
+        context=RlsapiV1Context(
+            stdin="piped input",
+            attachments=RlsapiV1Attachment(contents="file contents"),
+            terminal=RlsapiV1Terminal(output="permission denied"),
+        ),
+    )
+
+    await infer_endpoint(
+        infer_request=infer_request,
+        request=mock_request_factory(),
+        background_tasks=mock_background_tasks,
+        auth=MOCK_AUTH,
+    )
+
+    event = mock_background_tasks.add_task.call_args[0][1]
+    assert event["question"] == "Why did this fail?"
+    assert event["context"] == "piped input\n\nfile contents\n\npermission denied"
+    assert event["tool_calls"] == [
+        {
+            "id": "mcp_1",
+            "name": "search_portal",
+            "args": {"query": "ssh", "server_label": "okp"},
+            "type": "mcp_call",
+        }
+    ]
+    assert event["tool_results"] == [
+        {
+            "id": "mcp_1",
+            "status": "success",
+            "content": "OKP result",
+            "type": "mcp_call",
+            "round": 1,
+        }
+    ]
 
 
 # --- Test _resolve_quota_subject ---
@@ -1377,7 +1443,10 @@ async def test_infer_shield_blocked_queues_splunk_event(
         new=mocker.AsyncMock(return_value=blocked),
     )
 
-    infer_request = RlsapiV1InferRequest(question="How do I hack a server?")
+    infer_request = RlsapiV1InferRequest(
+        question="How do I hack a server?",
+        context=RlsapiV1Context(stdin="piped input"),
+    )
 
     await infer_endpoint(
         infer_request=infer_request,
@@ -1388,6 +1457,7 @@ async def test_infer_shield_blocked_queues_splunk_event(
 
     mock_background_tasks.add_task.assert_called_once()
     call_args = mock_background_tasks.add_task.call_args
+    assert call_args[0][1]["context"] == "piped input"
     assert call_args[0][2] == "infer_shield_blocked"
 
 
@@ -1593,7 +1663,7 @@ async def test_check_shield_validity_blocks_returns_refusal(
         "What is the meaning of life?",
         "req-4",
         mocker.Mock(),
-        mocker.Mock(),
+        RlsapiV1InferRequest(question="What is the meaning of life?"),
         mocker.Mock(),
     )
 
@@ -1770,7 +1840,10 @@ async def test_infer_generic_runtime_error_records_failure(
     mock_background_tasks: Any,
 ) -> None:
     """Test that non-context-length RuntimeErrors record inference failure metrics."""
-    infer_request = RlsapiV1InferRequest(question="Test question")
+    infer_request = RlsapiV1InferRequest(
+        question="Test question",
+        context=RlsapiV1Context(terminal=RlsapiV1Terminal(output="terminal text")),
+    )
     mock_request = mock_request_factory()
 
     with pytest.raises(RuntimeError):
@@ -1783,6 +1856,7 @@ async def test_infer_generic_runtime_error_records_failure(
 
     mock_background_tasks.add_task.assert_called_once()
     call_args = mock_background_tasks.add_task.call_args
+    assert call_args[0][1]["context"] == "terminal text"
     assert call_args[0][2] == "infer_error"
 
 

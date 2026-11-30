@@ -160,3 +160,26 @@ def test_user_agent_none_included_in_splunk_event(mocker: MockerFixture) -> None
     event = build_responses_event(data)
 
     assert event["user_agent"] is None
+
+
+def test_tool_calls_default_to_empty_and_pass_through(mocker: MockerFixture) -> None:
+    """Test tool_calls/tool_results default to empty and appear in the event."""
+    mocker.patch("observability.formats.responses.configuration")
+    data = ResponsesEventData(
+        input_text="test",
+        response_text="test",
+        conversation_id="conv-123",
+        inference_time=1.0,
+        model="test-model",
+        org_id="org1",
+        system_id="sys1",
+    )
+    event = build_responses_event(data)
+    assert event["tool_calls"] == []
+    assert event["tool_results"] == []
+
+    data.tool_calls = [{"id": "call_1", "name": "search_portal"}]
+    data.tool_results = [{"id": "call_1", "content": "result"}]
+    event = build_responses_event(data)
+    assert event["tool_calls"] == [{"id": "call_1", "name": "search_portal"}]
+    assert event["tool_results"] == [{"id": "call_1", "content": "result"}]
