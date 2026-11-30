@@ -1155,6 +1155,35 @@ async def test_infer_does_not_queue_request_telemetry_when_disabled(
     mock_store.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_infer_succeeds_when_request_telemetry_build_fails(
+    mocker: MockerFixture,
+    mock_configuration: AppConfig,
+    mock_auth_resolvers: None,
+    mock_request_factory: Callable[..., Any],
+    mock_background_tasks: Any,
+) -> None:
+    """Test that a failure building the telemetry record does not fail /infer."""
+    mock_telemetry_config = mocker.Mock()
+    mock_telemetry_config.request_telemetry.enabled = True
+    mocker.patch("observability.request_telemetry.configuration", mock_telemetry_config)
+    _setup_tool_call_llm_response(mocker)
+    mocker.patch(
+        "observability.request_telemetry.extract_tool_summaries",
+        side_effect=TypeError("boom"),
+    )
+
+    response = await infer_endpoint(
+        infer_request=RlsapiV1InferRequest(question="How do I list files?"),
+        request=mock_request_factory(),
+        background_tasks=mock_background_tasks,
+        auth=MOCK_AUTH,
+    )
+
+    assert response.data.text
+    assert not _telemetry_task_calls(mock_background_tasks)
+
+
 # --- Test _resolve_quota_subject ---
 
 

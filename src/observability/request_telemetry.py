@@ -14,18 +14,22 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
-from fastapi import BackgroundTasks
-from sqlalchemy.exc import SQLAlchemyError
+from fastapi import BackgroundTasks, Request
+from ogx_api.openai_responses import OpenAIResponseObject
 
 from app.database import get_session
 from configuration import configuration
+from constants import ENDPOINT_PATH_INFER
 from log import get_logger
+from models.api.requests import RlsapiV1InferRequest
 from models.common.responses.contexts import ResponsesContext
 from models.common.responses.responses_api_params import ResponsesApiParams
 from models.common.turn_summary import TurnSummary
 from models.database.request_telemetry import RequestTelemetry
 from utils.responses import build_tool_call_summary
+from utils.rh_identity import get_rh_identity_context
 from utils.suid import get_suid, normalize_conversation_id
+from utils.token_counter import TokenCounter
 
 logger = get_logger(__name__)
 
@@ -37,11 +41,11 @@ class RequestTelemetryData:  # pylint: disable=too-many-instance-attributes
     Attributes:
         id: Request ID (rlsapi v1) or OGX response ID (Responses API).
         endpoint: Endpoint path that served the request.
-        org_id: Red Hat organization ID, or empty string.
-        system_id: Red Hat system ID, or empty string.
+        org_id: Red Hat organization ID, or "auth_disabled".
+        system_id: Red Hat system or user ID, or "auth_disabled".
         model: Model identifier in provider/model format.
         question: The user's question, without attached context.
-        model_input: Exact input sent to the model.
+        model_input: Input of this request as sent to the model.
         response: Final response text sent to the client.
         instructions: System instructions sent to the model.
         conversation_id: Normalized OGX conversation ID, when one exists.
@@ -134,6 +138,28 @@ def serialize_model_input(model_input: Any) -> str:
     return json.dumps(items, default=str)
 
 
+def strip_nul_characters(value: Any) -> Any:
+    """Remove NUL characters from strings, recursively.
+
+    PostgreSQL text and JSON columns cannot store NUL (0x00) characters, which
+    can appear in user-provided content such as piped command output.
+
+    Args:
+        value: A string, list, dict, or other value.
+
+    Returns:
+        The value with NUL characters removed from every contained string.
+
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [strip_nul_characters(item) for item in value]
+    if isinstance(value, dict):
+        return {key: strip_nul_characters(item) for key, item in value.items()}
+    return value
+
+
 def store_request_telemetry(data: RequestTelemetryData) -> None:
     """Insert one ``request_telemetry`` row.
 
@@ -144,11 +170,13 @@ def store_request_telemetry(data: RequestTelemetryData) -> None:
 
     """
     try:
+        row = {key: strip_nul_characters(value) for key, value in asdict(data).items()}
         with get_session() as session:
-            session.add(RequestTelemetry(**asdict(data)))
+            session.add(RequestTelemetry(**row))
             session.commit()
         logger.debug("Stored request telemetry record %s", data.id)
-    except (SQLAlchemyError, RuntimeError) as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # noqa: BLE001
+        # Telemetry must never fail the request or the background task runner.
         logger.error(
             "Failed to store request telemetry record %s: %s",
             data.id,
@@ -178,6 +206,76 @@ def queue_request_telemetry(
         store_request_telemetry(data)
 
 
+def queue_infer_request_telemetry(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+    background_tasks: BackgroundTasks,
+    infer_request: RlsapiV1InferRequest,
+    request: Request,
+    request_id: str,
+    response: OpenAIResponseObject,
+    model_input: str,
+    instructions: str,
+    response_text: str,
+    model_id: str,
+    inference_time: float,
+    token_usage: TokenCounter,
+) -> None:
+    """Queue a request telemetry record for a completed /infer request.
+
+    No-op unless ``request_telemetry.enabled`` is set in the configuration.
+
+    Args:
+        background_tasks: FastAPI background task manager.
+        infer_request: Original rlsapi v1 inference request.
+        request: FastAPI request object used to resolve identity context.
+        request_id: Unique identifier for the request.
+        response: Full response object returned by the LLM call.
+        model_input: Exact input sent to the model (after redaction).
+        instructions: System instructions sent to the model.
+        response_text: Response text sent to the client.
+        model_id: Model identifier in provider/model format.
+        inference_time: Request processing duration in seconds.
+        token_usage: Token usage for the LLM call.
+
+    """
+    if not is_request_telemetry_enabled():
+        return
+    try:
+        org_id, system_id = get_rh_identity_context(request)
+        systeminfo = infer_request.context.systeminfo
+        tool_calls, tool_results = extract_tool_summaries(response.output)
+        data = RequestTelemetryData(
+            id=request_id,
+            endpoint=ENDPOINT_PATH_INFER,
+            org_id=org_id,
+            system_id=system_id,
+            model=model_id,
+            question=infer_request.question,
+            model_input=model_input,
+            response=response_text,
+            instructions=instructions,
+            response_id=response.id,
+            user_agent=request.headers.get("User-Agent"),
+            client_version=infer_request.context.cla.version or None,
+            system_os=systeminfo.os or None,
+            system_version=systeminfo.version or None,
+            system_arch=systeminfo.arch or None,
+            tool_calls=tool_calls,
+            tool_results=tool_results,
+            input_tokens=token_usage.input_tokens,
+            output_tokens=token_usage.output_tokens,
+            inference_time=inference_time,
+        )
+    except Exception as e:  # pylint: disable=broad-exception-caught  # noqa: BLE001
+        # Telemetry must never fail an already completed inference request.
+        logger.error(
+            "Failed to build request telemetry record for request %s: %s",
+            request_id,
+            type(e).__name__,
+        )
+        return
+    queue_request_telemetry(data, background_tasks)
+
+
 def queue_completed_response_telemetry(
     api_params: ResponsesApiParams,
     context: ResponsesContext,
@@ -202,8 +300,39 @@ def queue_completed_response_telemetry(
         return
     if context.moderation_result.decision != "passed":
         return
+    try:
+        data = _build_completed_response_data(
+            api_params, context, turn_summary, inference_time, response_text
+        )
+    except Exception as e:  # pylint: disable=broad-exception-caught  # noqa: BLE001
+        # Telemetry must never fail the request or cut a stream short.
+        logger.error("Failed to build request telemetry record: %s", type(e).__name__)
+        return
+    queue_request_telemetry(data, context.background_tasks)
+
+
+def _build_completed_response_data(
+    api_params: ResponsesApiParams,
+    context: ResponsesContext,
+    turn_summary: TurnSummary,
+    inference_time: float,
+    response_text: str,
+) -> RequestTelemetryData:
+    """Build the telemetry record for a completed Responses API request.
+
+    Args:
+        api_params: Responses API parameters for the completed request.
+        context: Request-scoped Responses API context.
+        turn_summary: Summary with tool calls, results, and token usage.
+        inference_time: Request processing duration in seconds.
+        response_text: Final text sent to the client.
+
+    Returns:
+        The record to store.
+
+    """
     org_id, system_id = context.rh_identity_context
-    data = RequestTelemetryData(
+    return RequestTelemetryData(
         id=turn_summary.id or get_suid(),
         endpoint=context.endpoint_path,
         org_id=org_id,
@@ -224,4 +353,3 @@ def queue_completed_response_telemetry(
         output_tokens=turn_summary.token_usage.output_tokens,
         inference_time=inference_time,
     )
-    queue_request_telemetry(data, context.background_tasks)

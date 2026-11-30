@@ -31,7 +31,7 @@ class RequestTelemetry(Base):  # pylint: disable=too-few-public-methods
     # Endpoint that served the request, e.g. "/v1/infer" or "/v1/responses"
     endpoint: Mapped[str] = mapped_column(index=True)
 
-    # Red Hat identity context; empty strings when not available
+    # Red Hat identity context; "auth_disabled" when RH Identity auth is not used
     org_id: Mapped[str] = mapped_column(default="", index=True)
     system_id: Mapped[str] = mapped_column(default="", index=True)
 
@@ -50,7 +50,8 @@ class RequestTelemetry(Base):  # pylint: disable=too-few-public-methods
     # The user's question, without attached context
     question: Mapped[str] = mapped_column(Text, default="")
 
-    # Exact input sent to the model (after PII redaction, when configured)
+    # Input of this request as sent to the model (after PII redaction, when
+    # configured). Excludes conversation history added server-side by OGX.
     model_input: Mapped[str] = mapped_column(Text, default="")
 
     # System instructions sent to the model

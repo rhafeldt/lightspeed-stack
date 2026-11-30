@@ -15,7 +15,8 @@ When enabled, a row is written to the `request_telemetry` table for:
   moderation
 
 Records are written in the background after the response is sent. A failure to
-store a record is logged and never affects the request.
+store a record is logged and never affects the request. NUL characters, which
+PostgreSQL cannot store, are removed from stored text.
 
 ### Compared to Splunk events
 
@@ -55,6 +56,10 @@ database:
 
 The table is created automatically at startup.
 
+Configure a persistent database. When the `database` section is omitted, the
+service falls back to a local SQLite file (`/tmp/lightspeed-stack.db`), which
+is lost when a container restarts and is not shared between replicas.
+
 ## Data handling
 
 Records contain end-user content: questions, attached files, terminal output,
@@ -62,8 +67,10 @@ tool output, and model responses, together with Red Hat organization and system
 identifiers. Enable this feature only where storing that content is approved.
 The service does not expire records; configure retention in the database.
 
-When PII redaction is configured, `model_input` holds the redacted input that
-was sent to the model. The `question` field holds the question as submitted.
+When PII redaction is configured for `/v1/infer`, `model_input` holds the
+redacted input that was sent to the model, but the `question` field holds the
+question as submitted. `/v1/responses` does not redact input, so both fields
+hold the input as submitted.
 
 ## Table schema
 
@@ -72,8 +79,8 @@ was sent to the model. The `question` field holds the question as submitted.
 | `id` | string | Request ID (`/v1/infer`) or OGX response ID (`/v1/responses`) |
 | `created_at` | timestamp | Time the record was stored |
 | `endpoint` | string | Endpoint path that served the request |
-| `org_id` | string | Red Hat organization ID, empty when unavailable |
-| `system_id` | string | Red Hat system ID, empty when unavailable |
+| `org_id` | string | Red Hat organization ID, `auth_disabled` when RH Identity authentication is not used |
+| `system_id` | string | Red Hat system or user ID, `auth_disabled` when RH Identity authentication is not used |
 | `user_agent` | string | `User-Agent` header |
 | `client_version` | string | CLA version from the request body (`/v1/infer` only) |
 | `system_os`, `system_version`, `system_arch` | string | Client system info (`/v1/infer` only) |
@@ -81,10 +88,10 @@ was sent to the model. The `question` field holds the question as submitted.
 | `response_id` | string | OGX response ID |
 | `model` | string | Model in `provider/model` format |
 | `question` | text | The user's question, without attached context |
-| `model_input` | text | Exact input sent to the model. JSON array of input items for `/v1/responses` |
+| `model_input` | text | Input of this request as sent to the model. For `/v1/responses`, the request `input` (a string, or a JSON array of input items); conversation history that OGX adds server-side is not included |
 | `instructions` | text | System instructions sent to the model |
 | `response` | text | Final response text |
-| `tool_calls` | JSON | List of tool calls (`id`, `name`, `args`, `type`) |
+| `tool_calls` | JSON | List of tool calls (`id`, `name`, `args`, `type`). For `/v1/responses`, client-side tool calls are omitted when server tools are merged (`X-LCS-Merge-Server-Tools`) |
 | `tool_results` | JSON | List of tool results (`id`, `status`, `content`, `type`, `round`) |
 | `input_tokens`, `output_tokens` | integer | Token usage |
 | `inference_time` | float | Request processing duration in seconds |

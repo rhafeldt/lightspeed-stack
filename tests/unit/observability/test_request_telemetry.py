@@ -43,6 +43,7 @@ from observability.request_telemetry import (
     queue_request_telemetry,
     serialize_model_input,
     store_request_telemetry,
+    strip_nul_characters,
 )
 from tests.unit.app.endpoints.test_responses import build_api_params_and_context
 from utils.token_counter import TokenCounter
@@ -659,3 +660,93 @@ def test_queue_completed_response_telemetry_without_response_id(
     data = mock_queue.call_args[0][0]
     assert data.id == "generated-id"
     assert data.response_id is None
+
+
+def test_strip_nul_characters_nested() -> None:
+    """Remove NUL characters from strings nested in lists and dicts."""
+    value = {"a": "x\x00y", "b": ["\x00z", 3, None], "c": {"d": "w\x00"}}
+
+    assert strip_nul_characters(value) == {
+        "a": "xy",
+        "b": ["z", 3, None],
+        "c": {"d": "w"},
+    }
+    assert strip_nul_characters(7) == 7
+
+
+def test_store_request_telemetry_strips_nul_characters(
+    sqlite_session_local: sessionmaker,
+) -> None:
+    """Store a row with NUL characters removed from text and JSON fields.
+
+    PostgreSQL rejects NUL characters, so they are removed before the insert.
+
+    Args:
+        sqlite_session_local: Session factory bound to an in-memory SQLite DB.
+
+    """
+    store_request_telemetry(
+        _make_data(
+            question="pwd\x00?",
+            model_input="pwd\x00?\n\nbinary\x00stdin",
+            tool_calls=[{"id": "c1", "name": "t", "args": {"q": "a\x00b"}}],
+        )
+    )
+
+    with sqlite_session_local() as session:
+        row = session.get(RequestTelemetry, "req-1")
+        assert row is not None
+        assert row.question == "pwd?"
+        assert row.model_input == "pwd?\n\nbinarystdin"
+        assert row.tool_calls == [{"id": "c1", "name": "t", "args": {"q": "ab"}}]
+
+
+def test_store_request_telemetry_non_sqlalchemy_error_is_logged(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Log and swallow errors that are not SQLAlchemy errors.
+
+    psycopg2 raises a plain ValueError for some invalid values, which
+    SQLAlchemy does not wrap.
+
+    Args:
+        mocker: The pytest mocker fixture.
+        caplog: Pytest log capture fixture.
+
+    """
+    mock_session = mocker.MagicMock()
+    mock_session.__enter__.return_value = mock_session
+    mock_session.commit.side_effect = ValueError("bad value")
+    mocker.patch(f"{MODULE}.get_session", return_value=mock_session)
+
+    with caplog.at_level(logging.ERROR):
+        store_request_telemetry(_make_data())
+
+    assert "Failed to store request telemetry record req-1: ValueError" in caplog.text
+
+
+def test_queue_completed_response_telemetry_build_error_is_logged(
+    mocker: MockerFixture,
+    mock_background_tasks: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Log and skip the record when building it raises.
+
+    Args:
+        mocker: The pytest mocker fixture.
+        mock_background_tasks: Mock FastAPI BackgroundTasks.
+        caplog: Pytest log capture fixture.
+
+    """
+    _set_enabled(mocker, True)
+    mock_queue = mocker.patch(f"{MODULE}.queue_request_telemetry")
+    mocker.patch(f"{MODULE}.serialize_model_input", side_effect=TypeError("boom"))
+    api_params, context, turn_summary = _build_completed(mocker, mock_background_tasks)
+
+    with caplog.at_level(logging.ERROR):
+        queue_completed_response_telemetry(
+            api_params, context, turn_summary, 1.0, "Use ls."
+        )
+
+    mock_queue.assert_not_called()
+    assert "Failed to build request telemetry record: TypeError" in caplog.text
