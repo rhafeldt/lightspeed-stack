@@ -13,6 +13,9 @@ from typing import Any, Optional
 
 import pytest
 from fastapi import HTTPException, status
+from ogx_api.openai_responses import (
+    OpenAIResponseOutputMessageMCPCall as MCPCall,
+)
 from ogx_client import ApiException
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -38,6 +41,7 @@ from authentication.rh_identity import RHIdentityData
 from configuration import AppConfig
 from models.api.requests.rlsapi import (
     RlsapiV1Attachment,
+    RlsapiV1CLA,
     RlsapiV1Context,
     RlsapiV1InferRequest,
     RlsapiV1SystemInfo,
@@ -52,6 +56,10 @@ from models.config import (
     RedactionConfig,
     RedactionRule,
     RedactionShieldConfiguration,
+)
+from observability.request_telemetry import (
+    RequestTelemetryData,
+    store_request_telemetry,
 )
 from tests.unit.conftest import make_openai_model, make_openai_models_list_response
 from tests.unit.utils.auth_helpers import mock_authorization_resolvers
@@ -1001,6 +1009,179 @@ async def test_infer_queues_splunk_event_on_success(
     call_args = mock_background_tasks.add_task.call_args
     assert call_args[0][1]["question"] == "How do I list files?"
     assert call_args[0][2] == "infer_with_llm"
+
+
+# --- Test request telemetry storage ---
+
+
+def _setup_tool_call_llm_response(mocker: MockerFixture) -> None:
+    """Mock the LLM call to return an MCP tool call and an assistant message.
+
+    Args:
+        mocker: The pytest mocker fixture.
+
+    """
+    mock_response = mocker.Mock()
+    mock_response.id = "resp_abc"
+    mock_response.output = [
+        MCPCall(
+            id="mcp_1",
+            name="search_docs",
+            arguments='{"query": "ls"}',
+            server_label="docs",
+            output="ls lists directory contents",
+        ),
+        _create_mock_response_output(mocker, "Use the ls command."),
+    ]
+    mock_usage = mocker.Mock()
+    mock_usage.input_tokens = 10
+    mock_usage.output_tokens = 5
+    mock_response.usage = mock_usage
+    _setup_responses_mock(mocker, mocker.AsyncMock(return_value=mock_response))
+
+
+def _telemetry_task_calls(mock_background_tasks: Any) -> list[Any]:
+    """Return the add_task calls that queue request telemetry storage.
+
+    Args:
+        mock_background_tasks: Mock FastAPI BackgroundTasks.
+
+    Returns:
+        List of matching add_task call objects.
+
+    """
+    return [
+        c
+        for c in mock_background_tasks.add_task.call_args_list
+        if c.args and c.args[0] is store_request_telemetry
+    ]
+
+
+@pytest.mark.asyncio
+async def test_infer_queues_request_telemetry_when_enabled(
+    mocker: MockerFixture,
+    mock_configuration: AppConfig,
+    mock_auth_resolvers: None,
+    mock_request_factory: Callable[..., Any],
+    mock_background_tasks: Any,
+) -> None:
+    """Test that a successful /infer queues a complete request telemetry record."""
+    mock_telemetry_config = mocker.Mock()
+    mock_telemetry_config.request_telemetry.enabled = True
+    mocker.patch("observability.request_telemetry.configuration", mock_telemetry_config)
+    _setup_tool_call_llm_response(mocker)
+
+    mock_rh_identity = mocker.Mock(spec=RHIdentityData)
+    mock_rh_identity.get_org_id.return_value = "org123"
+    mock_rh_identity.get_user_id.return_value = "system456"
+    mock_request = mock_request_factory(rh_identity=mock_rh_identity)
+
+    infer_request = RlsapiV1InferRequest(
+        question="How do I list files?",
+        context=RlsapiV1Context(
+            stdin="piped input",
+            systeminfo=RlsapiV1SystemInfo(os="RHEL", version="9.4", arch="x86_64"),
+            cla=RlsapiV1CLA(version="0.2.0"),
+        ),
+    )
+
+    response = await infer_endpoint(
+        infer_request=infer_request,
+        request=mock_request,
+        background_tasks=mock_background_tasks,
+        auth=MOCK_AUTH,
+    )
+
+    assert isinstance(response, RlsapiV1InferResponse)
+    telemetry_calls = _telemetry_task_calls(mock_background_tasks)
+    assert len(telemetry_calls) == 1
+    data = telemetry_calls[0].args[1]
+    assert isinstance(data, RequestTelemetryData)
+    assert data.id == response.data.request_id
+    assert data.endpoint == "/v1/infer"
+    assert data.org_id == "org123"
+    assert data.system_id == "system456"
+    assert data.model == "openai/gpt-4-turbo"
+    assert data.question == "How do I list files?"
+    assert "How do I list files?" in data.model_input
+    assert "piped input" in data.model_input
+    assert data.instructions
+    assert data.response == "Use the ls command."
+    assert data.response == response.data.text
+    assert data.response_id == "resp_abc"
+    assert data.user_agent == mock_request.headers["User-Agent"]
+    assert data.client_version == "0.2.0"
+    assert data.system_os == "RHEL"
+    assert data.system_version == "9.4"
+    assert data.system_arch == "x86_64"
+    assert data.tool_calls == [
+        {
+            "id": "mcp_1",
+            "name": "search_docs",
+            "args": {"query": "ls", "server_label": "docs"},
+            "type": "mcp_call",
+        }
+    ]
+    assert len(data.tool_results) == 1
+    assert data.tool_results[0]["content"] == "ls lists directory contents"
+    assert data.input_tokens == 10
+    assert data.output_tokens == 5
+    assert data.inference_time >= 0
+
+
+@pytest.mark.asyncio
+async def test_infer_does_not_queue_request_telemetry_when_disabled(
+    mocker: MockerFixture,
+    mock_configuration: AppConfig,
+    mock_auth_resolvers: None,
+    mock_request_factory: Callable[..., Any],
+    mock_background_tasks: Any,
+) -> None:
+    """Test that no request telemetry is queued when storage is disabled."""
+    assert mock_configuration.request_telemetry.enabled is False
+    _setup_tool_call_llm_response(mocker)
+    mock_store = mocker.patch("observability.request_telemetry.store_request_telemetry")
+
+    await infer_endpoint(
+        infer_request=RlsapiV1InferRequest(question="How do I list files?"),
+        request=mock_request_factory(),
+        background_tasks=mock_background_tasks,
+        auth=MOCK_AUTH,
+    )
+
+    assert not _telemetry_task_calls(mock_background_tasks)
+    # Only the Splunk event is queued
+    mock_background_tasks.add_task.assert_called_once()
+    mock_store.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_infer_succeeds_when_request_telemetry_build_fails(
+    mocker: MockerFixture,
+    mock_configuration: AppConfig,
+    mock_auth_resolvers: None,
+    mock_request_factory: Callable[..., Any],
+    mock_background_tasks: Any,
+) -> None:
+    """Test that a failure building the telemetry record does not fail /infer."""
+    mock_telemetry_config = mocker.Mock()
+    mock_telemetry_config.request_telemetry.enabled = True
+    mocker.patch("observability.request_telemetry.configuration", mock_telemetry_config)
+    _setup_tool_call_llm_response(mocker)
+    mocker.patch(
+        "observability.request_telemetry.extract_tool_summaries",
+        side_effect=TypeError("boom"),
+    )
+
+    response = await infer_endpoint(
+        infer_request=RlsapiV1InferRequest(question="How do I list files?"),
+        request=mock_request_factory(),
+        background_tasks=mock_background_tasks,
+        auth=MOCK_AUTH,
+    )
+
+    assert response.data.text
+    assert not _telemetry_task_calls(mock_background_tasks)
 
 
 # --- Test _resolve_quota_subject ---

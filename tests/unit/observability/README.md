@@ -12,6 +12,10 @@ Shared pytest fixtures for obesrvability unit tests.
 
 Unit tests for the in-process redacting span exporter.
 
+## [test_request_telemetry.py](test_request_telemetry.py)
+
+Unit tests for per-request telemetry records stored in the service database.
+
 ## [test_responses_splunk.py](test_responses_splunk.py)
 
 Unit tests for Splunk telemetry in the /responses endpoint.

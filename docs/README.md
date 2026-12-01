@@ -39,6 +39,8 @@ See the full documentation at [`../README.md`](../README.md) or browse sub-pages
 
 [Splunk integration](https://lightspeed-core.github.io/lightspeed-stack/user_doc/splunk.html)
 
+[Request telemetry records](https://lightspeed-core.github.io/lightspeed-stack/user_doc/request_telemetry.html)
+
 [OpenTelemetry tracing](https://lightspeed-core.github.io/lightspeed-stack/user_doc/opentelemetry.html)
 
 ## Developer doc

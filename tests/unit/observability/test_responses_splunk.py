@@ -1,7 +1,7 @@
 # pylint: disable=redefined-outer-name, too-many-locals, too-few-public-methods
 """Unit tests for Splunk telemetry in the /responses endpoint."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -22,7 +22,10 @@ from configuration import AppConfig
 from models.api.requests import ResponsesRequest
 from models.common.turn_summary import RAGContext, TurnSummary
 from observability.formats.responses import ResponsesEventData
-from observability.responses_telemetry import queue_responses_splunk_event
+from observability.responses_telemetry import (
+    queue_completed_response_event,
+    queue_responses_splunk_event,
+)
 from observability.splunk import _fire_and_forget_tasks
 from tests.unit.app.endpoints.test_responses import build_api_params_and_context
 from tests.unit.conftest import mock_async_ogx_client
@@ -829,3 +832,88 @@ class TestGetUserAgent:
         result = _get_user_agent(request)
 
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# queue_completed_response_event
+# ---------------------------------------------------------------------------
+
+
+class TestQueueCompletedResponseEvent:
+    """Unit tests for the queue_completed_response_event helper."""
+
+    def _build(
+        self, mocker: MockerFixture, background_tasks: Any, decision: str
+    ) -> tuple[Any, Any, TurnSummary, datetime]:
+        """Build api_params, context, turn summary and completion time.
+
+        Args:
+            mocker: The pytest mocker fixture.
+            background_tasks: Background task manager for the context.
+            decision: Moderation decision.
+
+        Returns:
+            Tuple of (api_params, context, turn_summary, completed_at).
+
+        """
+        started_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+        moderation = mocker.Mock()
+        moderation.decision = decision
+        api_params, context = build_api_params_and_context(
+            updated_request=_request_with_model_and_conv("Hello"),
+            client=mocker.Mock(),
+            auth=MOCK_AUTH,
+            input_text="Hello",
+            started_at=started_at,
+            moderation_result=moderation,
+            inline_rag_context=RAGContext(),
+            background_tasks=background_tasks,
+            rh_identity_context=("org1", "sys1"),
+        )
+        turn_summary = TurnSummary(id="resp_1")
+        return api_params, context, turn_summary, started_at + timedelta(seconds=2.5)
+
+    def test_queues_request_telemetry_with_inference_time(
+        self,
+        mock_background_tasks: Any,
+        mocker: MockerFixture,
+    ) -> None:
+        """Pass the computed inference time to queue_completed_response_telemetry."""
+        mock_splunk = mocker.patch(f"{TELEMETRY_MODULE}.queue_responses_splunk_event")
+        mock_telemetry = mocker.patch(
+            f"{TELEMETRY_MODULE}.queue_completed_response_telemetry"
+        )
+        api_params, context, turn_summary, completed_at = self._build(
+            mocker, mock_background_tasks, "passed"
+        )
+
+        queue_completed_response_event(
+            api_params, context, turn_summary, completed_at, "Model reply"
+        )
+
+        mock_splunk.assert_called_once()
+        assert mock_splunk.call_args[1]["inference_time"] == 2.5
+        mock_telemetry.assert_called_once_with(
+            api_params, context, turn_summary, 2.5, "Model reply"
+        )
+
+    def test_blocked_moderation_skips_request_telemetry(
+        self,
+        mock_background_tasks: Any,
+        mocker: MockerFixture,
+    ) -> None:
+        """Skip both Splunk and request telemetry when moderation blocked."""
+        mock_splunk = mocker.patch(f"{TELEMETRY_MODULE}.queue_responses_splunk_event")
+        mock_telemetry = mocker.patch(
+            f"{TELEMETRY_MODULE}.queue_completed_response_telemetry"
+        )
+        api_params, context, turn_summary, completed_at = self._build(
+            mocker, mock_background_tasks, "blocked"
+        )
+
+        queue_completed_response_event(
+            api_params, context, turn_summary, completed_at, "Model reply"
+        )
+
+        mock_splunk.assert_not_called()
+        mock_telemetry.assert_not_called()

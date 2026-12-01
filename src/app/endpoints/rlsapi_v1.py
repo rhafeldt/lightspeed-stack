@@ -46,6 +46,7 @@ from models.api.responses.successful.rlsapi import (
 from models.common import TurnSummary
 from models.config import Action, RedactionConfig
 from observability import InferenceEventData, build_inference_event, send_splunk_event
+from observability.request_telemetry import queue_infer_request_telemetry
 from pydantic_ai_lightspeed.capabilities.redaction.core import redact_text
 from utils.endpoints import check_configuration_loaded
 from utils.model_list import parse_model_list_response
@@ -881,6 +882,19 @@ async def infer_endpoint(  # pylint: disable=R0914,R0915
             "infer_with_llm",
             input_tokens=token_usage.input_tokens,
             output_tokens=token_usage.output_tokens,
+        )
+        queue_infer_request_telemetry(
+            background_tasks,
+            infer_request,
+            request,
+            request_id,
+            response,
+            moderated_input,
+            instructions,
+            response_text,
+            model_id,
+            inference_time,
+            token_usage,
         )
 
         logger.info(
